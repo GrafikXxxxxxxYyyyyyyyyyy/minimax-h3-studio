@@ -1,4 +1,4 @@
-"""Fetch the pinned local Diffusers snapshot and matching example FL2VA adapter."""
+"""Fetch the pinned local Diffusers snapshot and the Turbo adapters of the speed presets."""
 import sys
 from pathlib import Path
 
@@ -17,10 +17,13 @@ def download(models):
     print("H3 base: both local transformer partitions downloaded.", flush=True)
     snapshot_download(
         "lightx2v/Minimax-h3-Turbo", revision="ff0edf44b7a96e1b1b4a0c84287dfe9f6a7d133e",
-        allow_patterns=["minimax_h3_fl2v_turbo_4step_v0.1.safetensors", "LICENSE", "NOTICE"],
+        allow_patterns=["minimax_h3_fl2v_turbo_4step_v0.1.safetensors",
+                        "minimax_h3_fl2v_turbo_8step_v1.2_768p_bf16.safetensors",
+                        "minimax_h3_ref2v_turbo_4step_v0.1_bf16.safetensors",
+                        "minimax_h3_ref2v_turbo_8step_v1.1_768p_bf16.safetensors", "LICENSE", "NOTICE"],
         local_dir=models / "loras" / "lightx2v", max_workers=2,
     )
-    print("H3 base and FL2VA LoRA ready.", flush=True)
+    print("H3 base and Turbo adapters ready.", flush=True)
 
 
 if __name__ == "__main__":

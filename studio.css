@@ -6,6 +6,8 @@
 .gpu-meter {display:grid;gap:4px;padding:10px 16px;border:1px solid #96624c;border-radius:10px;background:#282126;color:#fff3e9}
 .gpu-meter small {color:#ffc7a9;font:600 .65rem/1.3 ui-monospace,monospace;letter-spacing:.1em}
 .gpu-meter progress {width:100%;height:9px;accent-color:#f8a273}
+#plan textarea,#plan input {font-weight:600}
+.gradio-container #stop {min-height:46px}
 .cover {margin:6px 0 12px;padding:clamp(20px,4vw,48px);border-radius:18px;color:#fbefe6;background:repeating-linear-gradient(112deg,transparent 0 38px,#ed9a6811 39px 40px),linear-gradient(110deg,#241e25 24%,#663d37 72%,#a75535)}
 .cover small {color:#ffbd98}.cover h1 {margin:8px 0 2px;font:600 clamp(2.3em,6vw,4em)/1.1 system-ui,sans-serif;letter-spacing:-.04em;color:inherit}
 .cover p {color:#f1d8c9;margin:6px 0}.gradio-container #render {background:#913d22;color:white;border:0;font-weight:650;min-height:46px}
