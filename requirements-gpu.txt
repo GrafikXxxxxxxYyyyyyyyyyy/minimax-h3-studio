@@ -1,0 +1,13 @@
+# Python 3.11+, Linux x86_64, NVIDIA CUDA. Install the matching CUDA torch
+# wheels first (e.g. --index-url https://download.pytorch.org/whl/cu128).
+# ffmpeg with libx264/AAC and ffprobe must also be installed on PATH.
+torch==2.9.1
+torchvision==0.24.1
+torchaudio==2.9.1
+diffusers==0.43.0
+transformers==5.24.1
+accelerate==1.16.0
+peft==0.22.0
+safetensors==0.8.0
+huggingface-hub==1.33.0
+av==16.1.0

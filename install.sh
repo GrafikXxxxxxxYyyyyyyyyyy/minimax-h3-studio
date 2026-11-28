@@ -1,0 +1,232 @@
+#!/usr/bin/env bash
+# Run inside the Linux GPU container, from any working directory.
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+ROOT=$(pwd -P)
+BASE=/opt/conda/bin/python
+PY="$ROOT/.venv/bin/python"
+
+die() { echo "install.sh: $*" >&2; exit 1; }
+[[ $(uname -s) == Linux && -x $BASE ]] || die "expected Linux and $BASE"
+mkdir -p -m 700 .runtime
+exec 9>.runtime/install.lock
+flock -n 9 || die "another installer holds .runtime/install.lock"
+for file in app.py requirements.txt requirements-gpu.txt download_weights.py; do
+    [[ -r $file ]] || die "missing $file in $ROOT"
+done
+
+# Use Linux process and socket identities even when ss/lsof are not installed.
+studio() {
+    "$BASE" - "$1" "$PY" <<'PYTHON'
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import select
+import signal
+import subprocess
+import sys
+import time
+
+action, python = sys.argv[1:]
+root = Path.cwd()
+state = root / ".runtime/studio.pid"
+argv = [python, str(root / "app.py"), "--port", "7860"]
+boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
+def start_ticks(proc):
+    # comm (field 2) may contain spaces or parentheses.
+    return (proc / "stat").read_text().rsplit(")", 1)[1].split()[19]
+
+
+def managed_process(record):
+    pid = record["pid"]
+    if record["boot"] != boot or not isinstance(pid, int) or pid <= 1:
+        return None
+    proc = Path(f"/proc/{pid}")
+    try:
+        fd = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return None
+    try:
+        if (proc.stat().st_uid == os.geteuid()
+                and start_ticks(proc) == record["start"]
+                and (proc / "cmdline").read_bytes().split(b"\0") == [*map(os.fsencode, argv), b""]
+                and (proc / "cwd").samefile(root)
+                and (proc / "exe").samefile(python)):
+            return fd
+    except (FileNotFoundError, ProcessLookupError):
+        pass
+    os.close(fd)
+    return None
+
+
+def listening(pid):
+    listeners = set()
+    for table in (Path("/proc/net/tcp"), Path("/proc/net/tcp6")):
+        if not table.exists():
+            continue
+        for line in table.read_text().splitlines()[1:]:
+            columns = line.split()
+            local, status, inode = columns[1], columns[3], columns[9]
+            address, port = local.split(":")
+            if status == "0A" and int(port, 16) == 7860:
+                if address != "0100007F" or pid is None:
+                    raise SystemExit("port 7860 has an unrelated or non-loopback listener")
+                listeners.add(f"socket:[{inode}]")
+    if not listeners:
+        return False
+    for entry in Path(f"/proc/{pid}/fd").iterdir():
+        try:
+            listeners.discard(os.readlink(entry))
+        except FileNotFoundError:
+            pass
+    if listeners:
+        raise SystemExit("port 7860 is owned by another process")
+    return True
+
+
+def configured():
+    conn = http.client.HTTPConnection("127.0.0.1", 7860, timeout=2)
+    try:
+        conn.request("GET", "/config")
+        reply = conn.getresponse()
+        return reply.status == 200 and isinstance(json.load(reply).get("components"), list)
+    except (OSError, http.client.HTTPException, ValueError, AttributeError):
+        return False
+    finally:
+        conn.close()
+
+
+def stop(fd):
+    poller = select.poll()
+    poller.register(fd, select.POLLIN)
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            signal.pidfd_send_signal(fd, sig)
+        except ProcessLookupError:
+            return
+        if poller.poll(15000):
+            return
+    raise SystemExit("previous Studio process did not stop")
+
+
+def revision():
+    digest = hashlib.sha256()
+    for pattern in ("*.py", "*.css", "requirements*.txt", "install.sh"):
+        for path in sorted(root.glob(pattern)):
+            digest.update(os.fsencode(path.name) + b"\0" + path.read_bytes() + b"\0")
+    # Weights are large; detect replacements without re-reading their contents.
+    for base, dirs, files in os.walk("models"):
+        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+        for name in sorted(f for f in files if not f.startswith(".")):
+            path = Path(base, name)
+            stat = path.stat()
+            digest.update(os.fsencode(path) + f"\0{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}\0".encode())
+    return digest.hexdigest()
+
+
+record = json.loads(state.read_text()) if state.exists() else None
+fd = managed_process(record) if record is not None else None
+active = listening(record["pid"] if fd is not None else None)
+if action == "check":
+    sys.exit(0)
+
+version = revision()
+if fd is not None:
+    if active and record["revision"] == version and configured():
+        print("H3 Studio already ready at http://127.0.0.1:7860")
+        sys.exit(0)
+    stop(fd)
+    os.close(fd)
+    listening(None)
+
+with (root / ".runtime/studio.log").open("ab", buffering=0) as log:
+    child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                             start_new_session=True, close_fds=True,
+                             env=dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
+                                      GRADIO_SERVER_NAME="127.0.0.1", GRADIO_SHARE="False",
+                                      PYTHONUNBUFFERED="1"))
+try:
+    record = dict(pid=child.pid, boot=boot, start=start_ticks(Path(f"/proc/{child.pid}")), revision=version)
+    tmp = state.with_suffix(".tmp")
+    tmp.write_text(json.dumps(record) + "\n")
+    tmp.replace(state)
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline:
+        if child.poll() is not None:
+            raise SystemExit(f"Studio exited ({child.returncode}); see .runtime/studio.log")
+        if listening(child.pid) and configured() and child.poll() is None:
+            break
+        time.sleep(1)
+    else:
+        raise SystemExit("Studio readiness timed out; see .runtime/studio.log")
+except BaseException:
+    child.kill()
+    child.wait()
+    state.unlink(missing_ok=True)
+    raise
+print(f"H3 Studio ready at http://127.0.0.1:7860 (PID {child.pid})")
+PYTHON
+}
+
+studio check
+if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+    apt=(apt-get -o Acquire::Retries=3)
+    if (( EUID != 0 )); then apt=(sudo -n "${apt[@]}"); fi
+    "${apt[@]}" update
+    "${apt[@]}" install -y --no-install-recommends ffmpeg
+fi
+ffmpeg -version >/dev/null
+ffprobe -version >/dev/null
+
+if [[ ! -e .venv ]]; then
+    "$BASE" -m venv --system-site-packages .venv
+else
+    [[ -x $PY && -f .venv/pyvenv.cfg ]] || die "incomplete .venv"
+    "$PY" -c 'import os, sys; sys.exit(not os.path.samefile(sys._base_executable, sys.argv[1]))' "$BASE" ||
+        die ".venv was created with a different Python"
+    if ! grep -Eiq '^include-system-site-packages[[:space:]]*=[[:space:]]*true[[:space:]]*$' .venv/pyvenv.cfg; then
+        "$BASE" -m venv --without-pip --system-site-packages .venv
+    fi
+fi
+
+missing=$("$PY" - <<'PYTHON'
+from importlib.metadata import PackageNotFoundError, version
+for name, pin in (("torch", "2.9.1+cu128"), ("torchvision", "0.24.1+cu128"), ("torchaudio", "2.9.1+cu128")):
+    try:
+        if version(name) == pin:
+            continue
+    except PackageNotFoundError:
+        pass
+    print(f"{name}=={pin}")
+PYTHON
+)
+pip_install=("$PY" -m pip --disable-pip-version-check install --no-input --retries 5)
+if [[ -n $missing ]]; then
+    mapfile -t wheels <<<"$missing"
+    "${pip_install[@]}" --index-url https://download.pytorch.org/whl/cu128 "${wheels[@]}"
+fi
+"${pip_install[@]}" -r requirements.txt -r requirements-gpu.txt
+"$PY" - <<'PYTHON'
+import torch, torchvision, torchaudio
+if (torch.__version__, torchvision.__version__, torchaudio.__version__) != (
+        "2.9.1+cu128", "0.24.1+cu128", "2.9.1+cu128"):
+    raise SystemExit("unexpected CUDA wheel versions")
+if torch.version.cuda != "12.8" or not torch.cuda.is_available():
+    raise SystemExit("CUDA 12.8 torch cannot access a GPU")
+PYTHON
+
+# Keep the same destination and Hub cache (including incomplete downloads)
+# across attempts. Only the downloader needs Hub network access.
+for attempt in 1 2 3; do
+    if HF_HUB_OFFLINE=0 TRANSFORMERS_OFFLINE=0 HF_HUB_DISABLE_IMPLICIT_TOKEN=1 \
+            "$PY" download_weights.py models; then
+        break
+    fi
+    (( attempt < 3 )) || die "weights download failed after $attempt attempts"
+    sleep "$((attempt * 5))"
+done
+studio start
