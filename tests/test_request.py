@@ -157,12 +157,12 @@ class RequestTests(unittest.TestCase):
 
     def test_canvas_buckets_and_seed(self):
         cases = {
-            "21:9": ((1088, 480), (1536, 672)), "16:9": ((960, 544), (1344, 768)),
-            "4:3": ((736, 544), (1024, 768)), "1:1": ((544, 544), (768, 768)),
-            "3:4": ((544, 736), (768, 1024)), "9:16": ((544, 960), (768, 1344)),
+            "21:9": ((1088, 480), (1536, 672), (2080, 896)), "16:9": ((960, 544), (1344, 768), (1792, 1024)),
+            "4:3": ((736, 544), (1024, 768), (1376, 1024)), "1:1": ((544, 544), (768, 768), (1024, 1024)),
+            "3:4": ((544, 736), (768, 1024), (1024, 1376)), "9:16": ((544, 960), (768, 1344), (1024, 1792)),
         }
         for aspect, sizes in cases.items():
-            for edge, size in zip((544, 768), sizes):
+            for edge, size in zip((544, 768, 1024), sizes):
                 with self.subTest(aspect=aspect, edge=edge):
                     req = self.request(aspect=aspect, short_edge=edge)
                     self.assertEqual((req.width, req.height), size)

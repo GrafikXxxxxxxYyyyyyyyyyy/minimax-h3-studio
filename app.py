@@ -195,7 +195,7 @@ def build():
                 gr.Markdown("### 02 &nbsp; Кадр")
                 with gr.Row():
                     aspect = gr.Dropdown(["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"], value="16:9", label="Формат")
-                    edge = gr.Radio([544, 768], value=768, label="Короткая сторона, px")
+                    edge = gr.Radio([544, 768, 1024], value=768, label="Короткая сторона, px")
                 duration = gr.Slider(5, 14, value=5, step=1, label="Целевая длина, с")
                 length = gr.Textbox(value=clip_length(5), interactive=False, show_label=False, container=False)
             with gr.Column(scale=5, min_width=300):

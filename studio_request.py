@@ -213,8 +213,8 @@ def _number(value, name):
 
 def canvas_size(aspect, short_edge) -> tuple[int, int]:
     """Return (width, height); scale Diffusers v0.43.0's pixel budget with the preset."""
-    short_edge = _integer(short_edge, "Размер", 544, 768)
-    if short_edge not in (544, 768) or aspect not in _ASPECTS:
+    short_edge = _integer(short_edge, "Размер", 544, 1024)
+    if short_edge not in (544, 768, 1024) or aspect not in _ASPECTS:
         raise ValueError("Неизвестное соотношение сторон или размер")
     w, h = map(int, aspect.split(":"))
     scale = min(short_edge / min(w, h), math.sqrt(short_edge**2 * (1344 / 768) / (w * h)))

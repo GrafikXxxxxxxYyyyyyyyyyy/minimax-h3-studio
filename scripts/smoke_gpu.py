@@ -144,7 +144,7 @@ def main():
                         help="Studio URL through the workstation SSH tunnel")
     parser.add_argument("--mode", nargs="+", choices=(*MODES, "all"), default=["text", "reference"])
     parser.add_argument("--checkpoint", default="H3")
-    parser.add_argument("--edge", choices=(544, 768), default=544, type=int)
+    parser.add_argument("--edge", choices=(544, 768, 1024), default=544, type=int)
     parser.add_argument("--steps", type=int, default=3, help="Sigma points including zero (2–100)")
     parser.add_argument("--lora", help="FL2VA .safetensors filename in the Studio catalog")
     parser.add_argument("--scale", type=float, default=0.0625)
