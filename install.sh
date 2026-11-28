@@ -5,9 +5,15 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 ROOT=$(pwd -P)
 BASE=/opt/conda/bin/python
 PY="$ROOT/.venv/bin/python"
+PROCESS_PY=$BASE
 
 die() { echo "install.sh: $*" >&2; exit 1; }
 [[ $(uname -s) == Linux && -x $BASE ]] || die "expected Linux and $BASE"
+if ! "$BASE" -c 'from os import pidfd_open; from signal import pidfd_send_signal' 2>/dev/null; then
+    PROCESS_PY=/usr/bin/python3
+    "$PROCESS_PY" -c 'from os import pidfd_open; from signal import pidfd_send_signal' ||
+        die "Python with Linux pidfd support is required for process management"
+fi
 mkdir -p -m 700 .runtime
 if ! [[ /proc/$$/fd/9 -ef .runtime/install.lock ]]; then
     exec 9>.runtime/install.lock
@@ -19,7 +25,7 @@ done
 
 # Use Linux process and socket identities even when ss/lsof are not installed.
 studio() {
-    "$BASE" - "$1" "$PY" <<'PYTHON'
+    "$PROCESS_PY" - "$1" "$PY" <<'PYTHON'
 import hashlib
 import http.client
 import json
