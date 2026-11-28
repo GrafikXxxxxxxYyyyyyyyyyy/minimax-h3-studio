@@ -9,6 +9,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from queue import Queue
+import re
+from threading import Lock
 from time import monotonic
 from uuid import uuid4
 
@@ -33,6 +35,57 @@ EXTENSIONS = {
     "video": (".mp4", ".mov", ".webm", ".mkv"),
     "audio": (".wav", ".mp3", ".flac", ".m4a", ".ogg"),
 }
+
+_gpu_lock = Lock()
+_gpu_state = ("GPU свободна", None, None, None, None)
+
+
+def gpu_panel():
+    with _gpu_lock:
+        stage, done, total, started, ended = _gpu_state
+    elapsed = "" if started is None else f" · {int((ended or monotonic()) - started)} с"
+    if done is not None:
+        bar = f'<progress aria-label="Завершённые шаги" value="{done}" max="{total}"></progress>'
+    elif started is not None and ended is None:
+        bar = '<progress aria-label="Выполняется"></progress>'
+    else:
+        bar = ""
+    return (f'<section class="gpu-meter"><small>GPU · ОБЩИЙ ПРОГРЕСС</small>'
+            f'<strong>{stage}{elapsed}</strong>{bar}</section>')
+
+
+def render_on_gpu(run, request, output, messages):
+    started = monotonic()
+
+    def state(stage, done=None, total=None, ended=None):
+        global _gpu_state
+        with _gpu_lock:
+            _gpu_state = (stage, done, total, started, ended)
+
+    def report(message):
+        # Only stage names and numeric counters are shared between browser sessions.
+        if match := re.fullmatch(r"Denoising (\d+)/(\d+)", message):
+            step, total = map(int, match.groups())
+            state(f"Генерация · шаг {step}/{total}", step - 1, total)
+        elif message.startswith("Loading "):
+            state("Загрузка чекпойнта")
+        elif message.startswith("Loaded "):
+            state("Подключение LoRA")
+        elif message.startswith("Generating "):
+            state("Кодирование условий и подготовка латентов")
+        elif message.startswith("Decoding "):
+            state("Декодирование видео и звука")
+        elif message.startswith("Encoding "):
+            state("Запись MP4 со стереозвуком")
+        messages.put(message)
+
+    state("Подготовка входных данных")
+    try:
+        run(request, output, report)
+    except Exception:
+        state("Генерация завершилась ошибкой", ended=monotonic())
+        raise
+    state("Готово · GPU свободна", ended=monotonic())
 
 
 class LocalStudio(gr.Blocks):
@@ -80,7 +133,7 @@ def run_scene(mode, prompt, first, last, refs, duration, aspect, edge, seed, ste
     yield None, None, f"Подготовка · seed {request.seed} · {request.width} × {request.height}"
     messages = Queue()
     with ThreadPoolExecutor(max_workers=1) as pool:
-        job = pool.submit(run, request, output, messages.put)
+        job = pool.submit(render_on_gpu, run, request, output, messages)
         job.add_done_callback(lambda _: messages.put(None))
         while (message := messages.get()) is not None:
             yield gr.skip(), gr.skip(), str(message)
@@ -122,6 +175,10 @@ def build():
         gr.HTML('<header class="mast"><b>H3 <i>/</i> МОНТАЖНАЯ</b><span>SELF-HOSTED &nbsp; / &nbsp; MINIMAX H3</span></header>'
                 '<section class="cover"><small>VIDEO + AUDIO &nbsp; / &nbsp; 24 FPS</small>'
                 '<h1>Новая сцена</h1><p>От сценария и ключевых кадров до видео со стереозвуком.</p></section>')
+        progress = gr.HTML(gpu_panel(), elem_id="gpu-live-panel")
+        timer = gr.Timer(1.0)
+        ui.load(gpu_panel, outputs=progress, queue=False, show_progress="hidden", api_visibility="private")
+        timer.tick(gpu_panel, outputs=progress, queue=False, show_progress="hidden", api_visibility="private")
         with gr.Row():
             with gr.Column(scale=6, min_width=320):
                 gr.Markdown("### 01 &nbsp; Материал")
@@ -161,7 +218,7 @@ def build():
                         vshift = gr.Number(value=12, label="Video shift")
                         ashift = gr.Number(value=3, label="Audio shift")
                 generate = gr.Button("Сгенерировать сцену", variant="primary", elem_id="render")
-                status = gr.Textbox(value="Ожидание запуска", label="Ход генерации", interactive=False)
+                status = gr.Textbox(value="Здесь появятся события вашего запроса.", label="Ваш запрос в этой вкладке", interactive=False)
         gr.Markdown("### 04 &nbsp; Просмотр")
         video = gr.Video(label="Готовая сцена · видео + звук", interactive=False)
         download = gr.File(label="Скачать исходный MP4", interactive=False)

@@ -232,13 +232,19 @@ def _denoiser_steps(transformer, names, scales, schedule, evaluations, report):
         step += 1
         report(f"Denoising {step}/{evaluations}")
 
+    def after_forward(_module, _args, _output):
+        if step == evaluations:
+            report("Decoding video and audio")
+
     hook = transformer.register_forward_pre_hook(before_forward)
+    after = transformer.register_forward_hook(after_forward)
     try:
         yield
         if step != evaluations:
             raise RuntimeError(f"Expected {evaluations} denoiser evaluations; observed {step}")
     finally:
         hook.remove()
+        after.remove()
 
 
 def _local_av_reference(path, kind):

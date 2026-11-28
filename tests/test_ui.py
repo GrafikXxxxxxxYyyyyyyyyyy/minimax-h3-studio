@@ -3,6 +3,7 @@ import tempfile
 import threading
 import types
 import unittest
+from queue import Queue
 from dataclasses import dataclass
 from pathlib import Path
 from unittest.mock import patch
@@ -21,6 +22,24 @@ class Scene:
 
 
 class StudioUITests(unittest.TestCase):
+    def test_shared_progress_exposes_only_stages_and_finished_steps(self):
+        def worker(req, output, report):
+            report("Loading /private/checkpoints/secret")
+            self.assertIn("Загрузка чекпойнта", app.gpu_panel())
+            self.assertNotIn("secret", app.gpu_panel())
+            report("Denoising 2/4")
+            self.assertIn("шаг 2/4", app.gpu_panel())
+            self.assertIn('value="1" max="4"', app.gpu_panel())
+            report("Decoding video and audio")
+            self.assertIn("Декодирование", app.gpu_panel())
+
+        app.render_on_gpu(worker, Scene(), None, Queue())
+        self.assertIn("Готово · GPU свободна", app.gpu_panel())
+        with self.assertRaises(ValueError):
+            app.render_on_gpu(unittest.mock.Mock(side_effect=ValueError("private")), Scene(), None, Queue())
+        self.assertIn("ошибкой", app.gpu_panel())
+        self.assertNotIn("private", app.gpu_panel())
+
     def test_adapter_stack(self):
         rows = app.add_adapter("a.safetensors", 0.75, [])
         self.assertEqual(app.add_adapter("b.safetensors", 0.1, rows),
