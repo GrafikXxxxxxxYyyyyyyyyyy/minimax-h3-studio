@@ -1,14 +1,17 @@
 """Offline contracts; optional CPU integration tests use no pretrained weights."""
 
-from contextlib import nullcontext
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from importlib import metadata
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -52,14 +55,40 @@ class LocalEngineTests(unittest.TestCase):
         path.touch()
         return str(path)
 
+    @contextmanager
+    def mock_runtime(self):
+        torch, manager, pipe = Mock(), Mock(), Mock()
+        torch.inference_mode.return_value = nullcontext()
+
+        def generate(**kwargs):
+            transformer = pipe.transformer_ref if "references" in kwargs else pipe.transformer
+            for _ in range(kwargs["num_inference_steps"] - 1):
+                transformer.register_forward_pre_hook.call_args.args[0](transformer, ())
+                transformer.register_forward_hook.call_args.args[0](transformer, (), None)
+            return {"generated": True}
+
+        pipe.side_effect = generate
+        with (
+            patch.dict("os.environ"),
+            patch.dict(sys.modules, {"torch": torch, "diffusers": SimpleNamespace(ComponentsManager=lambda: manager)}),
+            patch.object(engine.shutil, "which", return_value="/bin/tool"),
+            patch.object(engine, "_media", side_effect=lambda anchors, refs: {"references": refs} if refs else anchors),
+            patch.object(engine, "_load_pipeline", return_value=pipe) as load,
+            patch.object(engine, "_save") as save,
+        ):
+            try:
+                yield load, manager, pipe, save
+            finally:
+                engine.unload()
+
     def test_public_entry_point_all_workflows(self):
         picture = self.file("p.png")
-        for mode, (first, last, refs, workflow) in {
-            "text": (None, None, (), "t2va"),
-            "first": (picture, None, (), "fl2va"),
-            "last": (None, picture, (), "fl2va"),
-            "frames": (picture, picture, (), "fl2va"),
-            "reference": (None, None, (picture,), "ref2va"),
+        for mode, (first, last, refs) in {
+            "text": (None, None, ()),
+            "first": (picture, None, ()),
+            "last": (None, picture, ()),
+            "frames": (picture, picture, ()),
+            "reference": (None, None, (picture,)),
         }.items():
             with self.subTest(mode=mode):
                 request = replace(self.request, mode=mode, first=first, last=last, images=refs)
@@ -96,9 +125,10 @@ class LocalEngineTests(unittest.TestCase):
                 ):
                     destination = self.root / "generated.mp4"
                     engine.run(request, destination, progress.append)
-                root, used_workflow, names, _, _ = load.call_args.args
+                    manager.disable_auto_cpu_offload.assert_not_called()
+                    engine.unload()
+                root, names, _, _ = load.call_args.args
                 self.assertEqual(root, self.model.resolve())
-                self.assertEqual(used_workflow, workflow)
                 self.assertEqual([n for n in names if n.startswith("transformer")],
                                  ["transformer_ref" if mode == "reference" else "transformer"])
                 expected = dict(prompt=request.prompt, width=960, height=544, num_frames=124, num_inference_steps=5,
@@ -119,6 +149,206 @@ class LocalEngineTests(unittest.TestCase):
                 denoiser.register_forward_pre_hook.return_value.remove.assert_called_once()
                 manager.disable_auto_cpu_offload.assert_called_once()
                 save.assert_called_once_with({"generated": True}, destination, 960, 544, 124)
+
+    def test_warm_key_and_error_eviction(self):
+        output = self.root / "out.mp4"
+        messages = []
+        other = self.root / "second"
+        snapshot(other)
+        with self.mock_runtime() as (load, manager, pipe, save), patch.dict("os.environ", H3_ATTENTION_BACKEND="native"):
+            engine.run(self.request, output, messages.append)
+            engine.run(replace(self.request, seed=11, video_shift=6), output, messages.append)
+            self.assertEqual(load.call_count, 1)
+            self.assertEqual(messages.count("Reusing loaded model"), 1)
+            pipe.transformer.set_attention_backend.assert_called_once_with("native")
+            manager.enable_auto_cpu_offload.assert_called_once()
+            manager.disable_auto_cpu_offload.assert_not_called()
+            engine.run(replace(self.request, mode="first", first=self.file("img")), output, messages.append)
+            req = replace(self.request, checkpoint=str(other))
+            engine.run(req, output, messages.append)
+            self.assertEqual(load.call_count, 2)
+            self.assertEqual(manager.disable_auto_cpu_offload.call_count, 1)
+            save.side_effect = ValueError("broken export")
+            with self.assertRaisesRegex(ValueError, "broken export"):
+                engine.run(req, output, messages.append)
+            self.assertIsNone(engine._loaded)
+            save.side_effect = None
+            engine.run(req, output, messages.append)
+            self.assertEqual(load.call_count, 3)
+            engine.unload()
+            self.assertEqual(manager.disable_auto_cpu_offload.call_count, 3)
+
+    def test_preparation_errors_preserve_warm_model_and_adapters(self):
+        output = self.root / "out.mp4"
+        valid = replace(self.request, loras=((self.file("h3_fl2v_style.safetensors"), 0.5),))
+        reference = replace(self.request, mode="reference", images=(self.file("broken.png"),))
+        cases = [
+            (replace(reference, loras=valid.loras), ValueError, "other MiniMax-H3 partition"),
+            (replace(valid, mode="first", first=str(self.root / "missing.png")), FileNotFoundError, "missing.png"),
+            (replace(valid, aspect="9:16"), ValueError, "aspect does not match"),
+            (reference, OSError, "reference decode failed"),
+        ]
+        with self.mock_runtime() as (load, manager, pipe, save), patch.object(engine, "_load_adapter") as adapter:
+            pipe.transformer.active_adapters.return_value = ["studio_0"]
+            engine.run(valid, output, lambda _: None)
+            warm = engine._loaded
+            self.assertIsNotNone(warm)
+            for rejected, error, message in cases:
+                with self.subTest(reason=message):
+                    calls = pipe.call_count
+                    # The last case passes validation and fails at media decoding, still inside _prepare.
+                    with patch.object(engine, "_media", side_effect=OSError("reference decode failed")):
+                        with self.assertRaisesRegex(error, message):
+                            engine.run(rejected, output, lambda _: None)
+                    self.assertIs(engine._loaded, warm)
+                    self.assertEqual(pipe.call_count, calls)
+                    self.assertEqual(save.call_count, calls)
+                    engine.run(valid, output, lambda _: None)
+                    self.assertIs(engine._loaded, warm)
+                    self.assertEqual(save.call_count, calls + 1)
+                    load.assert_called_once()
+                    adapter.assert_called_once()
+                    manager.disable_auto_cpu_offload.assert_not_called()
+
+    def test_pipeline_error_evicts_warm_model_before_retry(self):
+        output = self.root / "out.mp4"
+        with self.mock_runtime() as (load, manager, pipe, save):
+            engine.run(self.request, output, lambda _: None)
+            generate = pipe.side_effect
+            pipe.side_effect = RuntimeError("denoiser failed")
+            with self.assertRaisesRegex(RuntimeError, "denoiser failed"):
+                engine.run(self.request, output, lambda _: None)
+            self.assertIsNone(engine._loaded)
+            load.assert_called_once()
+            manager.disable_auto_cpu_offload.assert_called_once()
+            save.assert_called_once()
+            pipe.side_effect = generate
+            engine.run(self.request, output, lambda _: None)
+            self.assertEqual(load.call_count, 2)
+            self.assertEqual(save.call_count, 2)
+
+    def test_only_partition_switches_reload_components_and_adapters(self):
+        picture = self.file("frame.png")
+        req = replace(self.request, loras=((self.file("style.safetensors"), 0.5),))
+        first = replace(req, mode="first", first=picture)
+        frames = replace(req, mode="frames", first=picture, last=picture)
+        reference = replace(self.request, mode="reference", images=(picture,))
+        requests = [req, first, frames, reference, req, first, req]
+        with self.mock_runtime() as (load, manager, pipe, _), patch.object(engine, "_load_adapter") as adapter:
+            pipe.transformer.active_adapters.return_value = ["studio_0"]
+            for request, models, loras in zip(requests, [1, 1, 1, 2, 3, 3, 3], [1, 1, 1, 1, 2, 2, 2]):
+                with self.subTest(mode=request.mode):
+                    engine.run(request, self.root / "out.mp4", lambda _: None)
+                    self.assertEqual((load.call_count, adapter.call_count), (models, loras))
+            self.assertEqual([call.args[1][0] for call in load.call_args_list],
+                             ["transformer", "transformer_ref", "transformer"])
+            self.assertEqual(manager.enable_auto_cpu_offload.call_count, 3)
+            self.assertEqual(manager.disable_auto_cpu_offload.call_count, 2)
+
+    @unittest.skipUnless(os.environ.get("H3_TEST_TINY_SNAPSHOT") and has_version("diffusers", "0.43.0"),
+                         "set H3_TEST_TINY_SNAPSHOT to a local synthetic H3 checkpoint for CPU comparison")
+    def test_auto_routing_bitwise_matches_workflow_pipelines_on_cpu(self):
+        import torch
+        from diffusers import ComponentsManager, ModularPipeline
+        from diffusers.modular_pipelines.minimax_h3 import MiniMaxH3ImageReference
+        from PIL import Image
+
+        root = Path(os.environ["H3_TEST_TINY_SNAPSHOT"]).resolve(strict=True)
+        first = Image.new("RGB", (48, 32), "#173759")
+        last = Image.new("RGB", (32, 64), "#999966")
+        cases = [
+            ("text", "t2va", {}), ("first", "fl2va", {"image": first}),
+            ("frames", "fl2va", {"image": first, "last_image": last}),
+            ("reference", "ref2va", {"references": [MiniMaxH3ImageReference(first)]}),
+            ("text", "t2va", {}), ("last", "fl2va", {"last_image": last}),
+        ]
+
+        def generate(pipe, media):
+            if "references" in media:
+                pipe.register_to_config(reference_image_short_edge=32, canvas_short_edge=32, canvas_max_pixels=1024)
+            with torch.inference_mode():
+                return pipe(prompt="A fox", width=32, height=32, num_frames=124, num_inference_steps=3,
+                            generator=torch.Generator(device="cpu").manual_seed(93), output_type="pt",
+                            output=["videos", "audio", "sampling_rate"], **media)
+
+        load_components = ModularPipeline.load_components
+        self.addCleanup(engine.unload)
+        with patch.object(ComponentsManager, "enable_auto_cpu_offload"), patch.dict(os.environ, H3_ATTENTION_BACKEND=""):
+            for (mode, workflow, media), expected_loads in zip(cases, (1, 0, 0, 1, 1, 0)):
+                with self.subTest(mode=mode):
+                    partition = engine.PARTITIONS[mode]
+                    _, names = engine._snapshot(str(root), partition)
+                    baseline = ModularPipeline.from_pretrained(str(root), workflow=workflow, local_files_only=True)
+                    baseline.load_components(names=names, dtype=torch.bfloat16, pretrained_model_name_or_path=str(root),
+                                             local_files_only=True)
+                    expected = generate(baseline, media)
+                    with patch.object(ModularPipeline, "load_components", autospec=True, side_effect=load_components) as loads:
+                        model = engine._get_model(root, partition, names, torch.bfloat16, lambda _: None)
+                        actual = generate(model.pipe, media)
+                        self.assertEqual(loads.call_count, expected_loads)
+                        if expected_loads:
+                            self.assertEqual(loads.call_args.kwargs["names"], names)
+                    other = "transformer" if partition == "transformer_ref" else "transformer_ref"
+                    self.assertIsNone(getattr(model.pipe, other, None))
+                    self.assertEqual(expected["sampling_rate"], actual["sampling_rate"])
+                    for key in ("videos", "audio"):
+                        a, b = expected[key], actual[key]
+                        self.assertEqual((a.shape, a.dtype), (b.shape, b.dtype))
+                        self.assertTrue(torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)), key)
+
+    def test_cancel_from_other_thread_is_scoped_to_current_run(self):
+        output = self.root / "out.mp4"
+        output.write_bytes(b"previous result")
+        with self.mock_runtime() as (load, manager, pipe, save), ThreadPoolExecutor(max_workers=1) as executor:
+            engine.cancel()  # idle, does not cancel the next run
+            engine.run(self.request, output, lambda _: None)
+            for stage in ("Reusing loaded model", "Denoising 2/4", "Decoding video and audio", "Encoding MP4 with generated stereo audio"):
+                reached, resume = threading.Event(), threading.Event()
+
+                def report(message):
+                    if message == stage:
+                        reached.set()
+                        self.assertTrue(resume.wait(5))
+
+                future = executor.submit(engine.run, self.request, output, report)
+                try:
+                    self.assertTrue(reached.wait(5), stage)
+                    engine.cancel()
+                finally:
+                    resume.set()
+                with self.assertRaises(engine.Cancelled):
+                    future.result(timeout=5)
+                self.assertEqual(output.read_bytes(), b"previous result")
+                save.assert_called_once()
+                manager.disable_auto_cpu_offload.assert_not_called()
+            engine.run(self.request, output, lambda _: None)
+            self.assertEqual(save.call_count, 2)
+            load.assert_called_once()
+            self.assertEqual(pipe.transformer.register_forward_hook.call_count,
+                             pipe.transformer.register_forward_hook.return_value.remove.call_count)
+
+    def test_cancel_before_atomic_publication(self):
+        if not has_version("numpy"):
+            self.skipTest("optional numpy")
+        import numpy as np
+
+        output = self.root / "previous.mp4"
+        output.write_bytes(b"old")
+        audio = Mock(ndim=3, shape=(1, 2, 32000))
+        audio.__getitem__ = Mock()
+        audio[0].detach().float().cpu().numpy.return_value = np.zeros((2, 32000))
+        tracks = [{"codec_type": "video", "width": 32, "height": 32, "nb_frames": 24},
+                  {"codec_type": "audio", "channels": 2, "sample_rate": 32000}]
+
+        def probe(*args, **kwargs):
+            engine.cancel()
+            return SimpleNamespace(stdout=json.dumps({"streams": tracks}))
+
+        with patch.object(engine, "_active", threading.Event()), patch.object(engine, "_mux"), patch.object(
+            subprocess, "run", side_effect=probe
+        ), self.assertRaises(engine.Cancelled):
+            engine._save({"audio": audio, "videos": [[None] * 24], "sampling_rate": 32000}, output, 32, 32, 24)
+        self.assertEqual(output.read_bytes(), b"old")
 
     def test_reference_order_and_membership(self):
         image, video, audio = (self.file(n) for n in ("pic.jpg", "motion.mp4", "voice.wav"))
@@ -187,7 +417,9 @@ class LocalEngineTests(unittest.TestCase):
         modular = Mock()
         modular.from_pretrained.return_value = pipe
         with patch.dict(sys.modules, {"diffusers": SimpleNamespace(ModularPipeline=modular)}):
-            engine._load_pipeline(self.model, "t2va", ["transformer"], None, "bf16")
+            engine._load_pipeline(self.model, ["transformer"], None, "bf16")
+            self.assertNotIn("workflow", modular.from_pretrained.call_args.kwargs)
+            self.assertEqual(pipe.load_components.call_args.kwargs["names"], ["transformer"])
             self.assertEqual(pipe.load_components.call_args.kwargs["pretrained_model_name_or_path"], source)
             self.assertTrue(pipe.load_components.call_args.kwargs["local_files_only"])
             self.assertTrue(modular.from_pretrained.call_args.kwargs["local_files_only"])
@@ -195,7 +427,7 @@ class LocalEngineTests(unittest.TestCase):
             for component in [None, SimpleNamespace(_diffusers_load_id="other-load")]:
                 pipe.transformer = component
                 with self.assertRaisesRegex(RuntimeError, "did not load"):
-                    engine._load_pipeline(self.model, "t2va", ["transformer"], None, "bf16")
+                    engine._load_pipeline(self.model, ["transformer"], None, "bf16")
 
     def test_lora_noop_or_incomplete_load_fails(self):
         pipe = Mock()
@@ -233,6 +465,78 @@ class LocalEngineTests(unittest.TestCase):
         self.assertEqual(transformer.active_adapters(), names)
         delta = transformer.get_submodule(target)(x) - baseline
         torch.testing.assert_close(delta, torch.full_like(delta, 16.0))
+
+    @unittest.skipUnless(has_version("diffusers", "0.43.0") and has_version("peft"), "optional pinned GPU packages")
+    def test_real_cached_stacks_and_base_roundtrip_on_cpu(self):
+        import torch
+        from diffusers import MiniMaxH3ModularPipeline, MiniMaxH3Transformer3DModel
+        from peft.tuners.tuners_utils import BaseTunerLayer
+        from safetensors.torch import save_file
+
+        checkpoint = self.root / "tiny-transformer"
+        MiniMaxH3Transformer3DModel(
+            num_attention_heads=1, attention_head_dim=16, hidden_size=16, num_layers=1, num_refiner_layers=1,
+            ffn_dim=16, in_channels=4, audio_in_channels=8, text_dim=16, freq_dim=16,
+            time_embed_hidden_dim=16, time_embed_dim=8, rope_freq_dim=2,
+        ).save_pretrained(checkpoint)
+        transformer = MiniMaxH3Transformer3DModel.from_pretrained(checkpoint, local_files_only=True)
+        pipe = SimpleNamespace(transformer=transformer, lora_state_dict=MiniMaxH3ModularPipeline.lora_state_dict)
+        model = engine._LoadedModel(checkpoint, "transformer", pipe, None)
+        first, second = (self.root / n for n in ("first.safetensors", "second.safetensors"))
+        gen = torch.Generator().manual_seed(42)
+        state = {}
+        for target, rank in [("proj_out", 2), ("audio_proj_out", 1)]:
+            size = transformer.get_submodule(target).weight.shape
+            state[target + ".lora_A.default.weight"] = torch.randn(rank, size[1], generator=gen)
+            state[target + ".lora_B.default.weight"] = torch.randn(size[0], rank, generator=gen)
+        state["proj_out.alpha"] = torch.tensor(1.0)
+        save_file(state, first, metadata={"alpha": "4"})
+        # No metadata: uncovered modules must get alpha==rank.
+        save_file(state, second)
+        stack = [(first, 0.5), (second, 0.25)]
+        inputs = dict(
+            hidden_states=torch.randn(1, 1, 16, generator=gen), audio_hidden_states=torch.randn(1, 1, 8, generator=gen),
+            encoder_hidden_states=torch.randn(1, 1, 16, generator=gen), timestep=torch.tensor([0.4]),
+            timestep_indices=torch.zeros(3, dtype=torch.long), token_tags=torch.tensor([0, 1, 2]),
+            position_ids=torch.zeros((3, 3)), video_indices=torch.tensor([0]), text_indices=torch.tensor([1]),
+            audio_indices=torch.tensor([2]), return_dict=False,
+        )
+        messages = []
+
+        def forward(adapters):
+            names, scales = engine._sync_adapters(model, adapters, messages.append)
+            with torch.no_grad(), engine._denoiser_steps(transformer, names, scales, (), 1, messages.append):
+                return transformer(**inputs)
+
+        def effective_b(module, adapter_name):
+            layer = transformer.get_submodule(module)
+            return layer.lora_B[adapter_name].weight * layer.scaling[adapter_name]
+
+        with patch.object(engine, "_load_adapter", wraps=engine._load_adapter) as load:
+            base = forward([])
+            output_a = forward(stack)
+            self.assertTrue(all(not torch.equal(a, b) for a, b in zip(base, output_a)))
+            torch.testing.assert_close(effective_b("proj_out", "studio_0"), state["proj_out.lora_B.default.weight"] * 0.25)
+            torch.testing.assert_close(effective_b("audio_proj_out", "studio_0"), state["audio_proj_out.lora_B.default.weight"] * 2)
+            torch.testing.assert_close(effective_b("audio_proj_out", "studio_1"), state["audio_proj_out.lora_B.default.weight"] * 0.25)
+            changed = forward([(first, 0.2), (second, 0.1)])
+            self.assertTrue(all(not torch.equal(a, b) for a, b in zip(changed, output_a)))
+            self.assertEqual(load.call_count, 2)
+            forward([(second, 1.0)])
+            self.assertEqual(load.call_count, 3)
+            restored = forward([])
+            self.assertFalse(any(isinstance(m, BaseTunerLayer) for m in transformer.modules()))
+            self.assertTrue(all(torch.equal(a, b) for a, b in zip(base, restored)))
+            again = forward(stack)
+            self.assertTrue(all(torch.equal(a, b) for a, b in zip(output_a, again)))
+            self.assertEqual(load.call_count, 5)
+            forward(list(reversed(stack)))
+            self.assertEqual(load.call_count, 7)
+            old = second.stat()
+            os.utime(second, ns=(old.st_atime_ns, old.st_mtime_ns + 1_000_000_000))
+            forward(list(reversed(stack)))
+            self.assertEqual(load.call_count, 9)
+            self.assertEqual(sum(s.startswith("Loaded ") for s in messages), 9)
 
     @unittest.skipUnless(has_version("numpy") and has_version("Pillow") and shutil.which("ffmpeg")
                          and shutil.which("ffprobe"), "optional offline media tools")

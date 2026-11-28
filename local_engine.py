@@ -1,29 +1,34 @@
 """Local MiniMax-H3 implementation for diffusers v0.43.0 (423ab905).
 
-The caller selects files from its configured roots. Nothing is discovered by
-name, downloaded, or shared between requests. ``steps`` counts sigma grid
+The caller selects files from its configured roots. Only the loaded model
+and its installed adapters are reused between requests. ``steps`` counts sigma grid
 points (terminal zero included); there are ``steps - 1`` denoiser calls.
 Optional ``lora_schedule[step][adapter]`` multiplies the adapter's base scale.
 """
 
 from __future__ import annotations
 
+import gc
 import json
 import math
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import threading
+import traceback
 import wave
 from collections.abc import Callable
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 
 FPS = 24
-WORKFLOWS = {"text": "t2va", "first": "fl2va", "last": "fl2va",
-             "frames": "fl2va", "reference": "ref2va"}
+PARTITIONS = {"text": "transformer", "first": "transformer", "last": "transformer",
+              "frames": "transformer", "reference": "transformer_ref"}
 COMPONENTS = {
     "transformer": ("diffusers", "MiniMaxH3Transformer3DModel"),
     "transformer_ref": ("diffusers", "MiniMaxH3Transformer3DModel"),
@@ -35,6 +40,58 @@ COMPONENTS = {
     "text_encoder": ("transformers", "Qwen3VLForConditionalGeneration"),
     "tokenizer": ("transformers", "Qwen2TokenizerFast"),
 }
+
+
+class Cancelled(RuntimeError):
+    """The active generation was stopped before its output was published."""
+
+
+@dataclass
+class _LoadedModel:
+    root: Path
+    partition: str
+    pipe: object
+    manager: object
+    adapters: tuple[tuple[Path, int, int], ...] = ()
+
+
+_loaded: _LoadedModel | None = None
+_run_lock = threading.Lock()
+_cancel_lock = threading.Lock()
+_active: threading.Event | None = None
+
+
+def cancel() -> None:
+    """Request cancellation of the active run only; never wait for inference."""
+    with _cancel_lock:
+        if _active is not None:
+            _active.set()
+
+
+def _check_cancelled():
+    active = _active
+    if active is not None and active.is_set():
+        raise Cancelled("Generation cancelled")
+
+
+def _unload_locked():
+    global _loaded
+    old, _loaded = _loaded, None
+    try:
+        if old is not None:
+            old.manager.disable_auto_cpu_offload()
+    finally:
+        del old
+        gc.collect()
+        torch = sys.modules.get("torch")
+        if torch is not None and torch.cuda.is_initialized():
+            torch.cuda.empty_cache()
+
+
+def unload() -> None:
+    """Release the cached pipeline and its offload hooks, after any active run."""
+    with _run_lock:
+        _unload_locked()
 
 
 def _file(value: str) -> Path:
@@ -81,7 +138,7 @@ def _references(request):
 
 
 def _validate(request):
-    if request.mode not in WORKFLOWS:
+    if request.mode not in PARTITIONS:
         raise ValueError(f"Unknown mode: {request.mode!r}")
     if not isinstance(request.prompt, str) or not request.prompt.strip():
         raise ValueError("A non-empty prompt is required")
@@ -151,24 +208,30 @@ def _snapshot(value, partition):
     for name, entry in index.items():
         if isinstance(entry, list) and name not in COMPONENTS:
             raise ValueError(f"Unexpected component in MiniMax-H3 index: {name}")
-    for name in names:
+    # Auto-routing reads specs for both partitions, even though only the
+    # requested one needs to be present on disk.
+    for name in COMPONENTS:
+        if name not in names and name not in index:
+            continue
         entry = index.get(name)
         expected = list(COMPONENTS[name])
         if not (isinstance(entry, list) and len(entry) == 3 and entry[:2] == expected
                 and isinstance(entry[2], dict) and entry[2].get("type_hint") == expected
                 and entry[2].get("subfolder") == name):
             raise ValueError(f"Wrong or missing loading specification for {name}")
-        if not (root / name).is_dir():
+        if name in names and not (root / name).is_dir():
             raise FileNotFoundError(root / name)
     return root, names
 
 
-def _load_pipeline(root, workflow, names, manager, dtype):
+def _load_pipeline(root, names, manager, dtype):
     from diffusers import ModularPipeline
 
     source = str(root)
+    # v0.43 chooses t2va/fl2va/ref2va from the inputs on every call. Keep the
+    # conditional blocks intact, but load weights only for this partition.
     pipe = ModularPipeline.from_pretrained(
-        source, workflow=workflow, components_manager=manager, local_files_only=True, trust_remote_code=False
+        source, components_manager=manager, local_files_only=True, trust_remote_code=False
     )
     # The official modular index points BACK to MiniMaxAI/MiniMax-H3 even in a
     # local copy. Override the source of every load, not just that of the index.
@@ -187,6 +250,62 @@ def _load_pipeline(root, workflow, names, manager, dtype):
     return pipe
 
 
+def _get_model(root, partition, components, dtype, report):
+    global _loaded
+    from diffusers import ComponentsManager
+
+    if _loaded is not None and (_loaded.root, _loaded.partition) == (root, partition):
+        report("Reusing loaded model")
+        return _loaded
+    if _loaded is not None:
+        _unload_locked()
+    report(f"Loading {root} [{partition}]")
+    _check_cancelled()
+    manager = ComponentsManager()
+    pipe = _load_pipeline(root, components, manager, dtype)
+    backend = os.environ.get("H3_ATTENTION_BACKEND")
+    if backend:
+        try:
+            getattr(pipe, partition).set_attention_backend(backend)
+        except Exception as error:
+            raise RuntimeError(f"Cannot enable H3_ATTENTION_BACKEND={backend!r}: {error}") from error
+    _loaded = _LoadedModel(root, partition, pipe, manager)
+    manager.enable_auto_cpu_offload(device="cuda", memory_reserve_margin="12GB")
+    return _loaded
+
+
+def _fold_module_alphas(state, path):
+    """Fold remaining Diffusers-layout alpha scalars once, leaving PEFT at alpha==rank."""
+    from safetensors import safe_open
+
+    alphas = {}
+    for key in list(state):
+        if key.endswith(".alpha"):
+            tensor = state.pop(key)
+            if tensor.numel() != 1:
+                raise ValueError(f"{path.name}: expected scalar {key}")
+            alphas[key.removesuffix(".alpha")] = float(tensor.item())
+    # With ANY per-module scalars the upstream converter suppresses file alpha.
+    # Recover it for modules without a scalar (mixed-rank adapters included).
+    with safe_open(str(path), framework="pt", device="cpu") as f:
+        file_alpha = (f.metadata() or {}).get("alpha")
+    for key, b in state.items():
+        if not key.endswith(".lora_B.weight"):
+            continue
+        module = key.removesuffix(".lora_B.weight")
+        a = state.get(module + ".lora_A.weight")
+        if a is None or a.ndim != 2 or b.ndim != 2 or not a.shape[0] or a.shape[0] != b.shape[1]:
+            raise ValueError(f"{path.name}: invalid LoRA pair for {module}")
+        rank = a.shape[0]
+        alpha = float(alphas.pop(module, rank if file_alpha is None else file_alpha))
+        if not math.isfinite(alpha):
+            raise ValueError(f"{path.name}: non-finite alpha for {module}")
+        if alpha != rank:
+            state[key] = b * (alpha / rank)
+    if alphas:
+        raise ValueError(f"{path.name}: alpha without a LoRA pair: {next(iter(alphas))}")
+
+
 def _load_adapter(pipe, transformer, partition, path, name):
     # Use the pinned H3 converter, including safetensors alpha metadata, fused
     # QKV de-interleaving, and PEFT key conversion. Check what PEFT installed:
@@ -198,6 +317,9 @@ def _load_adapter(pipe, transformer, partition, path, name):
     if prefixes not in ({"transformer"}, {partition}):
         raise ValueError(f"{path.name}: empty, mixed, or incorrect LoRA partition {prefixes}")
     prefix = prefixes.pop()
+    if any(key.endswith(".alpha") for key in state):
+        _fold_module_alphas(state, path)
+        metadata = None  # infer rank and alpha==rank per module after folding
     expected = {}
     for key, tensor in state.items():
         module, marker, factor = key[len(prefix) + 1:].rpartition(".lora_")
@@ -211,6 +333,37 @@ def _load_adapter(pipe, transformer, partition, path, name):
     }
     if name not in getattr(transformer, "peft_config", {}) or installed != expected:
         raise RuntimeError(f"{path.name}: adapter parameters were not fully installed on {partition}")
+    for key in installed:
+        module_name = key.rsplit(".lora_", 1)[0]
+        base_device = transformer.get_submodule(module_name).get_base_layer().weight.device
+        device = transformer.get_parameter(key).device
+        if device.type == "meta" or device != base_device:
+            raise RuntimeError(f"{path.name}: {key} is on {device}, base weights are on {base_device}")
+
+
+def _sync_adapters(model, adapters, report):
+    partition = model.partition
+    signature = []
+    for path, _scale in adapters:
+        resolved = path.resolve(strict=True)
+        stat = resolved.stat()
+        signature.append((resolved, stat.st_mtime_ns, stat.st_size))
+    names = [f"studio_{i}" for i in range(len(adapters))]
+    if model.adapters != tuple(signature):
+        transformer = getattr(model.pipe, partition)
+        if model.adapters:
+            from peft.tuners.tuners_utils import BaseTunerLayer
+
+            transformer.unload_lora()  # unwrap the base layers without merging weights
+            if getattr(transformer, "peft_config", None) or any(isinstance(m, BaseTunerLayer) for m in transformer.modules()):
+                raise RuntimeError(f"Failed to remove all LoRA layers from {partition}")
+            model.adapters = ()
+        for (path, scale), key, name in zip(adapters, signature, names):
+            _check_cancelled()
+            _load_adapter(model.pipe, transformer, partition, path, name)
+            model.adapters += (key,)
+            report(f"Loaded {path} on {partition}, scale={scale:g}")
+    return names, [scale for _, scale in adapters]
 
 
 @contextmanager
@@ -225,16 +378,19 @@ def _denoiser_steps(transformer, names, scales, schedule, evaluations, report):
 
     def before_forward(module, args):
         nonlocal step
+        _check_cancelled()
         if step >= evaluations:
             raise RuntimeError("Unexpected extra H3 denoiser evaluation")
         if schedule:
             module.set_adapters(names, weights=[a * b for a, b in zip(scales, schedule[step])])
         step += 1
         report(f"Denoising {step}/{evaluations}")
+        _check_cancelled()
 
     def after_forward(_module, _args, _output):
         if step == evaluations:
             report("Decoding video and audio")
+            _check_cancelled()
 
     hook = transformer.register_forward_pre_hook(before_forward)
     after = transformer.register_forward_hook(after_forward)
@@ -309,6 +465,7 @@ def _mux(frames, width, height, wav, destination):
         try:
             with proc.stdin as stream:
                 for frame in frames:
+                    _check_cancelled()
                     if frame.size != (width, height) or frame.mode != "RGB":
                         raise RuntimeError("Unexpected MiniMax-H3 video frame shape or format")
                     stream.write(frame.tobytes())
@@ -348,14 +505,44 @@ def _save(result, output, width, height, count):
                 or picture.get("width") != width or picture.get("height") != height
                 or int(picture.get("nb_frames", 0)) != count):
             raise RuntimeError("ffprobe did not confirm the requested video and stereo soundtrack")
-        video.replace(output)
+        # Linearize publication with cancel(): no cancelled run can replace an
+        # earlier successful MP4, even if cancellation arrived during ffprobe.
+        with _cancel_lock:
+            _check_cancelled()
+            video.replace(output)
 
 
 def run(request, output: Path, report: Callable[[str], None]) -> None:
     """Generate one MP4; only publish it after its stereo and video tracks pass ffprobe."""
+    global _active
+    with _run_lock:
+        with _cancel_lock:
+            _active = threading.Event()
+        try:
+            # A request rejected here never reached the model: keep it warm.
+            prepared = _prepare(request, output)
+            try:
+                _generate(request, report, *prepared)
+            except Cancelled:
+                raise
+            except BaseException as error:
+                traceback.clear_frames(error.__traceback__)
+                _unload_locked()
+                raise
+        except Cancelled as error:
+            # The UI can retain the exception. Don't retain denoising tensors
+            # from the interrupted call through its traceback as well.
+            traceback.clear_frames(error.__traceback__)
+            raise
+        finally:
+            with _cancel_lock:
+                _active = None
+
+
+def _prepare(request, output):
+    """Validate the request and decode its media without touching the model."""
     count, anchors, refs, adapters = _validate(request)
-    workflow = WORKFLOWS[request.mode]
-    partition = "transformer_ref" if workflow == "ref2va" else "transformer"
+    partition = PARTITIONS[request.mode]
     root, components = _snapshot(request.checkpoint, partition)
     output = Path(output).absolute()
     if output.suffix.lower() != ".mp4":
@@ -370,38 +557,35 @@ def run(request, output: Path, report: Callable[[str], None]) -> None:
     # these flags. All individual loaders below additionally require local files.
     os.environ.update(HF_HUB_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1")
     import torch
-    from diffusers import ComponentsManager
 
     if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(including_emulation=False):
         raise RuntimeError("MiniMax-H3 requires a CUDA GPU with native bfloat16 support")
-    kwargs = _media(anchors, refs)
-    report(f"Loading {root} [{workflow}: {partition}]")
-    manager = ComponentsManager()
-    pipe = _load_pipeline(root, workflow, components, manager, torch.bfloat16)
+    return output, count, adapters, partition, root, components, _media(anchors, refs)
+
+
+def _generate(request, report, output, count, adapters, partition, root, components, kwargs):
+    import torch
+
+    _check_cancelled()
+    model = _get_model(root, partition, components, torch.bfloat16, report)
+    _check_cancelled()
+    pipe = model.pipe
     transformer = getattr(pipe, partition)
-    names = []
-    scales = []
-    for i, (path, scale) in enumerate(adapters):
-        name = f"studio_{i}"
-        _load_adapter(pipe, transformer, partition, path, name)
-        names.append(name)
-        scales.append(scale)
-        report(f"Loaded {path} on {partition}, scale={scale:g}")
+    names, scales = _sync_adapters(model, adapters, report)
+    _check_cancelled()
     pipe.scheduler.set_shift(request.video_shift)
     pipe.audio_scheduler.set_shift(request.audio_shift)
-    manager.enable_auto_cpu_offload(device="cuda", memory_reserve_margin="12GB")
-    try:
-        evaluations = request.steps - 1
-        with torch.inference_mode(), _denoiser_steps(
-            transformer, names, scales, getattr(request, "lora_schedule", ()), evaluations, report
-        ):
-            report(f"Generating {count} frames at {FPS} fps, {evaluations} evaluations, seed={request.seed}")
-            result = pipe(
-                prompt=request.prompt, width=request.width, height=request.height, num_frames=count,
-                num_inference_steps=request.steps, generator=torch.Generator(device="cpu").manual_seed(request.seed),
-                output_type="pil", output=["videos", "audio", "sampling_rate"], **kwargs,
-            )
-        report("Encoding MP4 with generated stereo audio")
-        _save(result, output, request.width, request.height, count)
-    finally:
-        manager.disable_auto_cpu_offload()
+    evaluations = request.steps - 1
+    with torch.inference_mode(), _denoiser_steps(
+        transformer, names, scales, getattr(request, "lora_schedule", ()), evaluations, report
+    ):
+        report(f"Generating {count} frames at {FPS} fps, {evaluations} evaluations, seed={request.seed}")
+        _check_cancelled()
+        result = pipe(
+            prompt=request.prompt, width=request.width, height=request.height, num_frames=count,
+            num_inference_steps=request.steps, generator=torch.Generator(device="cpu").manual_seed(request.seed),
+            output_type="pil", output=["videos", "audio", "sampling_rate"], **kwargs,
+        )
+    report("Encoding MP4 with generated stereo audio")
+    _check_cancelled()
+    _save(result, output, request.width, request.height, count)
