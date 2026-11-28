@@ -16,13 +16,15 @@ cd "$(dirname "$0")"
 source_files=(app.py studio_request.py local_engine.py studio.css requirements.txt
               requirements-gpu.txt download_weights.py install.sh)
 remote=/workspace/minimax-h3-studio
-opts=(-o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=3)
+opts=(-a -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=3)
 
 # Transfer code only; do not forward GitHub credentials or package local weights.
 printf 'Deploying to %s:%s\n' "$target" "$remote"
-ssh "${opts[@]}" "$target" "mkdir -p '$remote'"
-COPYFILE_DISABLE=1 tar -cf - "${source_files[@]}" | ssh "${opts[@]}" "$target" "tar -xf - -C '$remote'"
-ssh -n "${opts[@]}" "$target" "cd '$remote' && bash install.sh"
+# First contact can ask for the host fingerprint; honor the user's trust policy.
+ssh -S none "${opts[@]}" "$target" "mkdir -p -m 700 '$remote/.runtime'"
+opts+=(-o BatchMode=yes)
+COPYFILE_DISABLE=1 tar -cf - "${source_files[@]}" | ssh -S none "${opts[@]}" "$target" \
+    "set -e; cd '$remote'; exec 9>.runtime/install.lock; flock -n 9 || { echo 'Another installation is running' >&2; exit 1; }; tar -xf -; exec bash install.sh"
 
 # One SSH master per target and port; rerunning does not start a second forward.
 control_dir="${HOME}/.ssh/h3-tunnels"

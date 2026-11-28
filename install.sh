@@ -9,7 +9,9 @@ PY="$ROOT/.venv/bin/python"
 die() { echo "install.sh: $*" >&2; exit 1; }
 [[ $(uname -s) == Linux && -x $BASE ]] || die "expected Linux and $BASE"
 mkdir -p -m 700 .runtime
-exec 9>.runtime/install.lock
+if ! [[ /proc/$$/fd/9 -ef .runtime/install.lock ]]; then
+    exec 9>.runtime/install.lock
+fi
 flock -n 9 || die "another installer holds .runtime/install.lock"
 for file in app.py requirements.txt requirements-gpu.txt download_weights.py; do
     [[ -r $file ]] || die "missing $file in $ROOT"
@@ -93,8 +95,14 @@ def configured():
     try:
         conn.request("GET", "/config")
         reply = conn.getresponse()
-        return reply.status == 200 and isinstance(json.load(reply).get("components"), list)
-    except (OSError, http.client.HTTPException, ValueError, AttributeError):
+        if reply.status != 200:
+            return False
+        config = json.load(reply)
+        return (any(dep.get("api_name") == "generate" for dep in config["dependencies"])
+                and any(c.get("props", {}).get("label") == "Локальный чекпойнт"
+                        and any(item[-1] == "H3" for item in c["props"].get("choices", []))
+                        for c in config["components"]))
+    except (OSError, http.client.HTTPException, ValueError, AttributeError, KeyError):
         return False
     finally:
         conn.close()
@@ -146,7 +154,9 @@ if fd is not None:
 with (root / ".runtime/studio.log").open("ab", buffering=0) as log:
     child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                              start_new_session=True, close_fds=True,
-                             env=dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
+                              env=dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
+                                       H3_CHECKPOINTS_DIR=str(root / "models/checkpoints"),
+                                       H3_LORAS_DIR=str(root / "models/loras"),
                                       GRADIO_SERVER_NAME="127.0.0.1", GRADIO_SHARE="False",
                                       PYTHONUNBUFFERED="1"))
 try:
@@ -179,7 +189,10 @@ if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
     "${apt[@]}" update
     "${apt[@]}" install -y --no-install-recommends ffmpeg
 fi
-ffmpeg -version >/dev/null
+encoders=$(ffmpeg -hide_banner -encoders)
+for enc in libx264 aac; do
+    grep -Eq "^[[:space:]]*[VA][^ ]* +${enc}( |$)" <<<"$encoders" || die "ffmpeg lacks encoder $enc"
+done
 ffprobe -version >/dev/null
 
 if [[ ! -e .venv ]]; then
@@ -204,7 +217,7 @@ for name, pin in (("torch", "2.9.1+cu128"), ("torchvision", "0.24.1+cu128"), ("t
     print(f"{name}=={pin}")
 PYTHON
 )
-pip_install=("$PY" -m pip --disable-pip-version-check install --no-input --retries 5)
+pip_install=("$PY" -m pip --disable-pip-version-check install --no-input --retries 5 --timeout 180)
 if [[ -n $missing ]]; then
     mapfile -t wheels <<<"$missing"
     "${pip_install[@]}" --index-url https://download.pytorch.org/whl/cu128 "${wheels[@]}"

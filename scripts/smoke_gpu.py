@@ -1,6 +1,6 @@
 r"""Manual paid GPU smoke test for the Studio /generate API (Gradio 6.28).
 
-    python scripts/smoke_gpu.py --run-paid --url http://127.0.0.1:7860 \
+    python scripts/smoke_gpu.py --run-paid --url http://127.0.0.1:17868 \
         --checkpoint H3 --edge 544 --steps 3 --output-dir smoke
 
 Defaults to text then reference; use --mode all for five paid jobs, or select
@@ -140,7 +140,8 @@ def run_mode(client, args, mode, media, text_video, cache):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--run-paid", action="store_true", help="Explicitly authorize GPU job submission")
-    parser.add_argument("--url", default="http://127.0.0.1:7860", help="Self-hosted Studio URL")
+    parser.add_argument("--url", default=f"http://127.0.0.1:{os.environ.get('H3_LOCAL_PORT', '17868')}",
+                        help="Studio URL through the workstation SSH tunnel")
     parser.add_argument("--mode", nargs="+", choices=(*MODES, "all"), default=["text", "reference"])
     parser.add_argument("--checkpoint", default="H3")
     parser.add_argument("--edge", choices=(544, 768), default=544, type=int)
