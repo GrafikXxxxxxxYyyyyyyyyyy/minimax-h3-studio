@@ -8,7 +8,52 @@ PY="$ROOT/.venv/bin/python"
 PROCESS_PY=$BASE
 
 die() { echo "install.sh: $*" >&2; exit 1; }
-[[ $(uname -s) == Linux && -x $BASE ]] || die "expected Linux and $BASE"
+
+# Stop before fetching ~200 GiB onto a machine that cannot run the full BF16
+# weights: one 62 GiB transformer partition has to fit on the GPU, and about
+# 134 GiB of weights sit in RAM while a checkpoint loads. Limits of the
+# container count, not only those of the host.
+check_hardware() {
+    local vram ram limit file free models=0 fatal=() warn=()
+    vram=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -n 1 | tr -dc 0-9) || true
+    if [[ -z $vram ]]; then
+        fatal+=("no NVIDIA GPU is visible to nvidia-smi")
+    elif (( vram < 78000 )); then
+        fatal+=("GPU 0 has $((vram / 1024)) GiB of memory; the unquantized model needs an 80 GB card or larger")
+    elif (( vram < 94000 )); then
+        warn+=("GPU 0 has $((vram / 1024)) GiB; only a 96 GB card has been tested, large canvases may not fit")
+    fi
+    ram=$(( $(awk '/^MemTotal:/ {print $2}' /proc/meminfo) * 1024 ))
+    for file in /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory/memory.limit_in_bytes; do
+        limit=$(cat "$file" 2>/dev/null) || continue
+        if [[ $limit =~ ^[0-9]+$ ]] && (( limit < ram )); then ram=$limit; fi
+    done
+    ram=$((ram / 1073741824))
+    if (( ram < 140 )); then
+        fatal+=("$ram GiB of RAM is available to this container; loading a checkpoint needs about 134 GiB for weights alone")
+    elif (( ram < 200 )); then
+        warn+=("$ram GiB of RAM; 256 GB is recommended and less than 341 GiB has not been tested")
+    fi
+    # Weights take about 202 GiB. Count what is already downloaded, so that an
+    # installed or half-downloaded machine is not refused on a later run.
+    if [[ -d models ]]; then models=$(du -sk models 2>/dev/null | tail -n 1 | cut -f1) || true; fi
+    models=$(( ${models:-0} / 1048576 ))
+    free=$(( $(df -Pk . | awk 'NR == 2 {print $4}') / 1048576 ))
+    if (( models < 200 && free + models < 210 )); then
+        fatal+=("$free GiB of disk is free and $models GiB of weights are present; about 210 GiB is needed in total (350 GB disk recommended)")
+    fi
+    echo "Hardware: GPU 0 $(( ${vram:-0} / 1024 )) GiB, RAM $ram GiB, disk $free GiB free, weights present $models GiB"
+    if (( ${#warn[@]} )); then printf 'install.sh: warning: %s\n' "${warn[@]}" >&2; fi
+    if (( ${#fatal[@]} )); then
+        printf 'install.sh: unsuitable hardware: %s\n' "${fatal[@]}" >&2
+        [[ ${H3_SKIP_HARDWARE_CHECK:-} == 1 ]] || die "set H3_SKIP_HARDWARE_CHECK=1 to install anyway"
+    fi
+}
+
+[[ $(uname -s) == Linux ]] || die "expected a Linux GPU machine"
+check_hardware
+if [[ ${1:-} == --check ]]; then exit 0; fi
+[[ -x $BASE ]] || die "expected $BASE (image pytorch/pytorch:2.9.1-cuda12.8-cudnn9-runtime)"
 if ! "$BASE" -c 'from os import pidfd_open; from signal import pidfd_send_signal' 2>/dev/null; then
     PROCESS_PY=/usr/bin/python3
     "$PROCESS_PY" -c 'from os import pidfd_open; from signal import pidfd_send_signal' ||
